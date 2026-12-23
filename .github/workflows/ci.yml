@@ -28,4 +28,4 @@ jobs:
             '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
           | timeout 10 node dist/cli.js | tee out.jsonl
-          grep -q '"get_company"' out.jsonl
+          grep -q '"lookup_company"' out.jsonl && grep -q '"recent_incorporations_sample"' out.jsonl
