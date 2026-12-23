@@ -58,6 +58,32 @@ export function parseLlpin(raw: string): Parsed {
   };
 }
 
+/** A company or LLP identifier, read and sorted by kind. */
+export type RegistryId = { ok: true; kind: "company" | "llp"; value: string } | { ok: false; message: string };
+
+/**
+ * Reads a CIN or an LLPIN and says which it is. FCRNs are recognised and refused with a reason.
+ *
+ * @param raw - the identifier as given.
+ */
+export function parseRegistryId(raw: string): RegistryId {
+  const squashed = squash(raw);
+  if (/^F\d{5}$/.test(squashed)) {
+    return {
+      ok: false,
+      message: `${squashed} is an FCRN (a foreign company registered in India). Verizol covers Indian companies and LLPs only, so it has no record for it.`,
+    };
+  }
+  const cin = parseCin(raw);
+  if (cin.ok) return { ok: true, kind: "company", value: cin.value };
+  const llpin = parseLlpin(raw);
+  if (llpin.ok) return { ok: true, kind: "llp", value: llpin.value };
+  return {
+    ok: false,
+    message: `"${raw}" is not a CIN or an LLPIN. A CIN has 21 characters (like L85110KA1981PLC013115); an LLPIN looks like AAB-1234. Use search_companies to find one by name.`,
+  };
+}
+
 /**
  * Reads a DIN: eight digits. Shorter numbers are padded, since DINs are often written without leading zeros.
  *

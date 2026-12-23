@@ -1,30 +1,42 @@
 /**
- * The Verizol MCP server: four read-only tools over Verizol's public API.
+ * The Verizol MCP server: four read-only tools over Verizol's APIs.
  *
- * Every tool spends the caller's own API credits at the API's normal prices
- * (a lookup costs 1 credit, a search with a match 2; failed calls and empty
- * searches are free). The server keeps no data and no state between calls.
+ * The lookups and the search spend the caller's own API credits at the API's
+ * normal prices (a lookup costs 1 credit, a search with a match 2; failed calls
+ * and empty searches are free). The recent-incorporations sample is free and
+ * needs no key. The server keeps no data and no state between calls.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { VERSION, VerizolApiError, VerizolClient, type ApiMeta, type ClientOptions } from "./client.js";
-import { parseCin, parseDin, parseLlpin, type Parsed } from "./identifiers.js";
-import { directorUrl, companyUrl, llpUrl } from "./links.js";
+import {
+  VERSION,
+  VerizolApiError,
+  VerizolClient,
+  fetchLatestIncorporations,
+  type ApiMeta,
+  type ClientOptions,
+  type Incorporation,
+} from "./client.js";
+import { parseDin, parseRegistryId } from "./identifiers.js";
+import { companyUrl, directorUrl, llpUrl } from "./links.js";
 
 const SITE = "https://verizol.ai";
 const KEYS_PAGE = `${SITE}/userApiKeys`;
 const CREDITS_PAGE = `${SITE}/mca-data-api`;
+const NEW_COMPANIES_PAGE = `${SITE}/new-incorporated-companies`;
 
 export interface ServerOptions extends Partial<ClientOptions> {
-  /** Missing when VERIZOL_API_KEY is not set: the server still starts, and every tool explains how to add one. */
+  /** Missing when VERIZOL_API_KEY is not set: the server still starts, and the paid tools explain how to add one. */
   apiKey?: string;
+  /** Base URL of the website's public API, which serves the free sample. */
+  siteApiUrl?: string;
 }
 
 /** Answers that the assistant reads: plain text, the record as JSON, and what the call cost. */
-function success(summary: string, record: unknown, meta: ApiMeta): CallToolResult {
-  return { content: [{ type: "text", text: `${summary}\n\n${JSON.stringify(record, null, 2)}\n\n${costLine(meta)}` }] };
+function success(summary: string, record: unknown, footer: string): CallToolResult {
+  return { content: [{ type: "text", text: `${summary}\n\n${JSON.stringify(record, null, 2)}\n\n${footer}` }] };
 }
 
 function failure(message: string): CallToolResult {
@@ -55,8 +67,6 @@ export function explainError(error: unknown, notFound: string): string {
       return `${error.message} Create a key at ${KEYS_PAGE} and set it as VERIZOL_API_KEY in this MCP server's settings.`;
     case error.status === 402:
       return `${error.message} Add API credits at ${CREDITS_PAGE}.${ref}`;
-    case error.status === 403:
-      return `${error.message}${ref}`;
     case error.status === 404:
       return notFound;
     case error.status === 429:
@@ -68,7 +78,7 @@ export function explainError(error: unknown, notFound: string): string {
   }
 }
 
-const NO_KEY = `No Verizol API key is set. Create one at ${KEYS_PAGE} (sandbox keys start with vz_test_ and are free), then set it as VERIZOL_API_KEY in this MCP server's settings and restart the assistant.`;
+const NO_KEY = `No Verizol API key is set. Create one at ${KEYS_PAGE} (sandbox keys start with vz_test_ and are free), then set it as VERIZOL_API_KEY in this MCP server's settings and restart the assistant. recent_incorporations_sample works without a key.`;
 
 const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
 
@@ -94,10 +104,12 @@ interface SearchMatch {
   type: "company" | "llp";
 }
 
+const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+
 /**
  * Builds the server with its tools registered.
  *
- * @param options - the API key, and for tests a base URL and fetch.
+ * @param options - the API key, and for tests the base URLs and fetch.
  */
 export function createServer(options: ServerOptions = {}): McpServer {
   const server = new McpServer(
@@ -105,9 +117,10 @@ export function createServer(options: ServerOptions = {}): McpServer {
     {
       instructions:
         "Verizol gives Indian company, LLP and director data from MCA records. " +
-        "When the user gives a name, call search_companies first to get the CIN or LLPIN, then get_company or get_llp. " +
-        "get_company already lists the directors with their DINs; call get_director for a director's other companies. " +
-        "Each call spends the user's Verizol API credits, so do not repeat a lookup you already have.",
+        "When the user gives a name, call search_companies first to get the CIN or LLPIN, then lookup_company. " +
+        "lookup_company already lists a company's directors with their DINs; call lookup_director for a director's other companies. " +
+        "recent_incorporations_sample is free and shows the newest registrations. " +
+        "The other calls spend the user's Verizol API credits, so do not repeat a lookup you already have.",
     },
   );
 
@@ -115,17 +128,48 @@ export function createServer(options: ServerOptions = {}): McpServer {
     ? new VerizolClient({ apiKey: options.apiKey, baseUrl: options.baseUrl, fetch: options.fetch, timeoutMs: options.timeoutMs })
     : null;
 
-  /** Runs one lookup with the shared checks: a key is set and the identifier reads. */
-  async function lookup<T>(parsed: Parsed, path: (id: string) => string, notFound: (id: string) => string, render: (data: T, meta: ApiMeta) => CallToolResult): Promise<CallToolResult> {
-    if (!client) return failure(NO_KEY);
-    if (!parsed.ok) return failure(parsed.message);
-    try {
-      const { data, meta } = await client.get<T>(path(parsed.value));
-      return render(data, meta);
-    } catch (error) {
-      return failure(explainError(error, notFound(parsed.value)));
-    }
-  }
+  server.registerTool(
+    "lookup_company",
+    {
+      title: "Look up a company or LLP",
+      description:
+        "The MCA registry record of an Indian company by its 21-character CIN, or of an LLP by its LLPIN (like AAB-1234; " +
+        "the hyphen is optional). For a company: name, status, incorporation date, category, class, ROC, listed or not, " +
+        "activity, authorised and paid-up capital, state, district, registered address and contact, and current directors " +
+        "(DIN, name, designation, appointment date; up to 50). For an LLP: name, status, incorporation date, address, " +
+        "activity, contribution and designated partners. Each answer has a source_url to the record on verizol.ai. " +
+        "Foreign companies (FCRNs) are not covered. Costs 1 Verizol API credit. If you only have a name, call search_companies first.",
+      inputSchema: {
+        identifier: z.string().describe("A CIN (e.g. L85110KA1981PLC013115) or an LLPIN (e.g. AAO-4164)"),
+      },
+      annotations: { ...readOnly, title: "Look up a company or LLP" },
+    },
+    async ({ identifier }) => {
+      if (!client) return failure(NO_KEY);
+      const id = parseRegistryId(identifier);
+      if (!id.ok) return failure(id.message);
+      try {
+        if (id.kind === "company") {
+          const { data, meta } = await client.get<CompanyRecord>(`/companies/${encodeURIComponent(id.value)}`);
+          const directors = data.directors?.length ?? 0;
+          return success(
+            `${data.company_name ?? data.cin} (CIN ${data.cin})${data.status ? `, ${data.status}` : ""}. ${plural(directors, "director", "directors")} listed.`,
+            { kind: "company", ...data, source_url: companyUrl(data.cin, data.company_name) },
+            costLine(meta),
+          );
+        }
+        const { data, meta } = await client.get<LlpRecord>(`/llps/${encodeURIComponent(id.value)}`);
+        return success(
+          `${data.llp_name ?? data.llpin} (LLPIN ${data.llpin})${data.status ? `, ${data.status}` : ""}.`,
+          { kind: "llp", ...data, source_url: llpUrl(data.llpin, data.llp_name) },
+          costLine(meta),
+        );
+      } catch (error) {
+        const label = id.kind === "company" ? `company with CIN ${id.value}` : `LLP with LLPIN ${id.value}`;
+        return failure(explainError(error, `No ${label} is in Verizol's records. Check it, or find it with search_companies.`));
+      }
+    },
+  );
 
   server.registerTool(
     "search_companies",
@@ -133,115 +177,112 @@ export function createServer(options: ServerOptions = {}): McpServer {
       title: "Search companies and LLPs by name",
       description:
         "Find Indian companies and LLPs whose registered names match a query, to get their CIN or LLPIN. " +
-        "Names that start with the query come first. Returns up to `limit` matches (default 5, at most 10), each with " +
-        "value (the CIN or LLPIN), label (the registered name) and type (company or llp). " +
-        "Costs 2 Verizol API credits when something matches; no match is free.",
+        "Names that start with the query come first. Returns up to `limit` candidates (default 5, at most 10), each with " +
+        "identifier (the CIN or LLPIN), name, kind (company or llp) and source_url. Status and state are not included: " +
+        "call lookup_company on the candidate you need. Costs 2 Verizol API credits when something matches; no match is free.",
       inputSchema: {
-        name: z.string().trim().min(2).max(120).describe("Part of the company or LLP name, e.g. 'infosys' or 'falcon access'"),
-        limit: z.number().int().min(1).max(10).optional().describe("How many matches to return, 1 to 10. Default 5."),
+        query: z.string().trim().min(2).max(120).describe("Part of the company or LLP name, e.g. 'infosys' or 'falcon access'"),
+        limit: z.number().int().min(1).max(10).optional().describe("How many candidates to return, 1 to 10. Default 5."),
       },
       annotations: { ...readOnly, title: "Search companies and LLPs by name" },
     },
-    async ({ name, limit }) => {
+    async ({ query, limit }) => {
       if (!client) return failure(NO_KEY);
       try {
-        const { data, meta } = await client.get<SearchMatch[]>("/search/companies", { name, limit });
+        const { data, meta } = await client.get<SearchMatch[]>("/search/companies", { name: query, limit });
         if (data.length === 0) {
-          return { content: [{ type: "text", text: `No company or LLP name matches "${name}". Try a shorter or different part of the name. (No credits used.)` }] };
+          return { content: [{ type: "text", text: `No company or LLP name matches "${query}". Try a shorter or different part of the name. (No credits used.)` }] };
         }
-        const matches = data.map((m) => ({
-          ...m,
-          profile_url: m.type === "llp" ? llpUrl(m.value, m.label) : companyUrl(m.value, m.label),
+        const candidates = data.map((m) => ({
+          identifier: m.value,
+          name: m.label,
+          kind: m.type,
+          source_url: m.type === "llp" ? llpUrl(m.value, m.label) : companyUrl(m.value, m.label),
         }));
-        return success(`${data.length} match${data.length === 1 ? "" : "es"} for "${name}":`, matches, meta);
+        return success(`${plural(data.length, "candidate", "candidates")} for "${query}":`, candidates, costLine(meta));
       } catch (error) {
-        return failure(explainError(error, `No company or LLP name matches "${name}".`));
+        return failure(explainError(error, `No company or LLP name matches "${query}".`));
       }
     },
   );
 
   server.registerTool(
-    "get_company",
+    "lookup_director",
     {
-      title: "Get a company by CIN",
+      title: "Look up a director by DIN",
       description:
-        "Master data for an Indian company from MCA records, by its 21-character CIN: name, status, incorporation date, " +
-        "category, class, ROC, listed or not, activity, authorised and paid-up capital, state, district, registered " +
-        "address and contact, current directors (DIN, name, designation, appointment date; up to 50) and when the " +
-        "record was last updated. Costs 1 Verizol API credit. If you only have a name, call search_companies first.",
-      inputSchema: {
-        cin: z.string().describe("The company's CIN, e.g. L85110KA1981PLC013115"),
-      },
-      annotations: { ...readOnly, title: "Get a company by CIN" },
-    },
-    async ({ cin }) =>
-      lookup<CompanyRecord>(
-        parseCin(cin),
-        (id) => `/companies/${encodeURIComponent(id)}`,
-        (id) => `No company with CIN ${id} is in Verizol's records. Check the CIN, or find it with search_companies.`,
-        (data, meta) =>
-          success(
-            `${data.company_name ?? data.cin} (${data.cin})${data.status ? `, ${data.status}` : ""}. ` +
-              `${data.directors?.length ?? 0} director${data.directors?.length === 1 ? "" : "s"} listed.`,
-            { ...data, profile_url: companyUrl(data.cin, data.company_name) },
-            meta,
-          ),
-      ),
-  );
-
-  server.registerTool(
-    "get_llp",
-    {
-      title: "Get an LLP by LLPIN",
-      description:
-        "Registry profile of an Indian limited liability partnership by its LLPIN (like AAB-1234; the hyphen is optional): " +
-        "name, status, incorporation date, state, district, address, activity, total contribution, designated partners " +
-        "(DIN, name, status, joined and left dates; up to 50) and when the record was last updated. " +
-        "Costs 1 Verizol API credit. If you only have a name, call search_companies first.",
-      inputSchema: {
-        llpin: z.string().describe("The LLPIN, e.g. AAO-4164"),
-      },
-      annotations: { ...readOnly, title: "Get an LLP by LLPIN" },
-    },
-    async ({ llpin }) =>
-      lookup<LlpRecord>(
-        parseLlpin(llpin),
-        (id) => `/llps/${encodeURIComponent(id)}`,
-        (id) => `No LLP with LLPIN ${id} is in Verizol's records. Check the LLPIN, or find it with search_companies.`,
-        (data, meta) =>
-          success(
-            `${data.llp_name ?? data.llpin} (${data.llpin})${data.status ? `, ${data.status}` : ""}.`,
-            { ...data, profile_url: llpUrl(data.llpin, data.llp_name) },
-            meta,
-          ),
-      ),
-  );
-
-  server.registerTool(
-    "get_director",
-    {
-      title: "Get a director by DIN",
-      description:
-        "A company director by their 8-digit DIN: name, status, and the companies they are linked to (CIN, company name, " +
-        "status, designation, appointment date; up to 10) with the total count. Personal contact details are never " +
-        "returned. Costs 1 Verizol API credit. To find a DIN, call get_company and read its directors.",
+        "A company director by their 8-digit DIN: name, DIN status, and the companies they are linked to (CIN, company " +
+        "name, status, designation, appointment date; up to 10) with the total count, and a source_url on verizol.ai. " +
+        "Disqualification under section 164 is not included. Personal contact details are never returned. " +
+        "Costs 1 Verizol API credit. To find a DIN, call lookup_company and read its directors.",
       inputSchema: {
         din: z.string().describe("The director's DIN, e.g. 01234567"),
       },
-      annotations: { ...readOnly, title: "Get a director by DIN" },
+      annotations: { ...readOnly, title: "Look up a director by DIN" },
     },
-    async ({ din }) =>
-      lookup<DirectorRecord>(
-        parseDin(din),
-        (id) => `/directors/${encodeURIComponent(id)}`,
-        (id) => `No director with DIN ${id} is in Verizol's records.`,
-        (data, meta) =>
-          success(
-            `${data.name ?? "Director"} (DIN ${data.din}), linked to ${data.linked_companies_total ?? 0} compan${data.linked_companies_total === 1 ? "y" : "ies"}.`,
-            { ...data, profile_url: directorUrl(data.din, data.name) },
-            meta,
-          ),
-      ),
+    async ({ din }) => {
+      if (!client) return failure(NO_KEY);
+      const parsed = parseDin(din);
+      if (!parsed.ok) return failure(parsed.message);
+      try {
+        const { data, meta } = await client.get<DirectorRecord>(`/directors/${encodeURIComponent(parsed.value)}`);
+        const total = data.linked_companies_total ?? 0;
+        return success(
+          `${data.name ?? "Director"} (DIN ${data.din}), linked to ${plural(total, "company", "companies")}.`,
+          { ...data, source_url: directorUrl(data.din, data.name) },
+          costLine(meta),
+        );
+      } catch (error) {
+        return failure(explainError(error, `No director with DIN ${parsed.value} is in Verizol's records.`));
+      }
+    },
+  );
+
+  server.registerTool(
+    "recent_incorporations_sample",
+    {
+      title: "Sample of newly registered companies and LLPs",
+      description:
+        "The newest Indian companies and LLPs registered with the MCA, newest first: identifier (CIN or LLPIN), name, " +
+        "city, state, status and incorporation date, with a source_url each. A free sample of Verizol's daily new-incorporations " +
+        "feed (up to 20 of each); it needs no API key and costs no credits. The full feed, with filters and contact " +
+        `details, is at ${NEW_COMPANIES_PAGE}.`,
+      inputSchema: {
+        kind: z.enum(["companies", "llps", "both"]).optional().describe("Which registrations to list. Default both."),
+        limit: z.number().int().min(1).max(20).optional().describe("How many of each kind, 1 to 20. Default 8."),
+      },
+      annotations: { ...readOnly, title: "Sample of newly registered companies and LLPs" },
+    },
+    async ({ kind = "both", limit = 8 }) => {
+      try {
+        const latest = await fetchLatestIncorporations(limit, { siteApiUrl: options.siteApiUrl, fetch: options.fetch, timeoutMs: options.timeoutMs });
+        const shape = (row: Incorporation, type: "company" | "llp") => ({
+          identifier: row.identifier,
+          name: row.name,
+          kind: type,
+          city: row.city ?? null,
+          state: row.state ?? null,
+          status: row.status ?? null,
+          incorporation_date: row.incorporationDate ?? null,
+          source_url: type === "llp" ? llpUrl(row.identifier, row.name) : companyUrl(row.identifier, row.name),
+        });
+        const record = {
+          ...(kind !== "llps" ? { companies: latest.companies.map((r) => shape(r, "company")) } : {}),
+          ...(kind !== "companies" ? { llps: latest.llps.map((r) => shape(r, "llp")) } : {}),
+        };
+        const counts = [
+          kind !== "llps" ? plural(latest.companies.length, "company", "companies") : null,
+          kind !== "companies" ? plural(latest.llps.length, "LLP", "LLPs") : null,
+        ].filter(Boolean);
+        return success(
+          `The newest registrations: ${counts.join(" and ")}.`,
+          record,
+          `Free sample; no credits used. The full daily feed: ${NEW_COMPANIES_PAGE}.`,
+        );
+      } catch (error) {
+        return failure(explainError(error, "Verizol could not read the latest incorporations right now."));
+      }
+    },
   );
 
   return server;

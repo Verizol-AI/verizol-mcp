@@ -8,18 +8,20 @@ Ask your assistant things like:
 
 - "Who are the directors of Infosys, and what other companies does the first one run?"
 - "Is FALCON ACCESS LLP still active? When was it registered?"
-- "What's the paid-up capital of L85110KA1981PLC013115?"
+- "Show me some of the newest companies registered with the MCA."
 
 ## Tools
 
-| Tool | What it returns | Cost |
-| --- | --- | --- |
-| `search_companies` | Companies and LLPs whose names match, with CIN or LLPIN | 2 credits when something matches; no match is free |
-| `get_company` | Company master data by CIN: status, capital, ROC, activity, address, contact, directors | 1 credit |
-| `get_llp` | LLP profile by LLPIN: status, contribution, activity, address, partners | 1 credit |
-| `get_director` | A director by DIN and the companies they are linked to | 1 credit |
+| Tool | Input | Returns | Cost |
+| --- | --- | --- | --- |
+| `lookup_company` | `identifier`: a CIN or an LLPIN | The registry record: status, capital, ROC, activity, address, contact, and directors or partners, with a `source_url` | 1 credit |
+| `search_companies` | `query`, `limit` (max 10) | Candidates with CIN or LLPIN, name, kind and `source_url` | 2 credits when something matches; no match is free |
+| `lookup_director` | `din` (8 digits) | DIN status and the companies the director is linked to | 1 credit |
+| `recent_incorporations_sample` | `kind`, `limit` (max 20) | The newest companies and LLPs registered with the MCA | Free, no key needed |
 
-Every answer includes a link to the record's page on verizol.ai. Failed calls are free. Director personal contact details are never returned.
+Failed calls are free. Director personal contact details are never returned.
+
+Not covered yet: foreign companies (FCRNs), director disqualification, and MCA21 portal status.
 
 ## Get an API key
 
@@ -70,7 +72,7 @@ Any MCP client that runs local servers over stdio works: run `npx -y @verizol/mc
 | `VERIZOL_API_KEY` | Yes | Your Verizol API key |
 | `VERIZOL_API_URL` | No | API base URL; defaults to `https://api.verizol.ai/v1` |
 
-Without a key the server still starts, and every tool replies with how to add one.
+Without a key the server still starts: `recent_incorporations_sample` works, and the other tools reply with how to add one.
 
 ## Limits
 

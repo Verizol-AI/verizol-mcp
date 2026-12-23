@@ -51,6 +51,53 @@ interface Problem {
   request_id?: string;
 }
 
+/** The website's own public API, which serves the free samples. No key, no credits. */
+export const DEFAULT_SITE_API_URL = "https://api.verizol.ai/api";
+
+/** One newly registered company or LLP, as the free feed lists it. */
+export interface Incorporation {
+  identifier: string;
+  name: string;
+  city?: string | null;
+  state?: string | null;
+  status?: string | null;
+  incorporationDate?: string | null;
+}
+
+/**
+ * Reads the newest companies and LLPs from the free feed that verizol.ai's homepage shows.
+ *
+ * @param limit - rows per list, 1 to 20.
+ * @param options - the site API's base URL and, in tests, fetch.
+ * @throws VerizolApiError when the feed cannot be read.
+ */
+export async function fetchLatestIncorporations(
+  limit: number,
+  options: { siteApiUrl?: string; fetch?: typeof fetch; timeoutMs?: number } = {},
+): Promise<{ companies: Incorporation[]; llps: Incorporation[] }> {
+  const base = (options.siteApiUrl ?? DEFAULT_SITE_API_URL).replace(/\/+$/, "");
+  const url = new URL(`${base}/listing/latest-incorporations`);
+  url.searchParams.set("limit", String(limit));
+  let response: Response;
+  try {
+    response = await (options.fetch ?? fetch)(url, {
+      headers: { Accept: "application/json", "User-Agent": USER_AGENT },
+      signal: AbortSignal.timeout(options.timeoutMs ?? 20_000),
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new VerizolApiError(`Could not reach Verizol (${reason}). Try again shortly.`, 0, "network_error");
+  }
+  const body = (await response.json().catch(() => null)) as {
+    success?: boolean;
+    data?: { companies?: Incorporation[]; llps?: Incorporation[] };
+  } | null;
+  if (!response.ok || !body?.success || !body.data) {
+    throw new VerizolApiError("Verizol could not read the latest incorporations right now. Try again shortly.", response.status, "feed_unavailable");
+  }
+  return { companies: body.data.companies ?? [], llps: body.data.llps ?? [] };
+}
+
 export class VerizolClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
